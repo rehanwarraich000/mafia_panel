@@ -161,6 +161,11 @@ app.use(helmet({
 }));
 app.use(express.json({ limit: '20kb' }));
 app.use(express.urlencoded({ extended: false, limit: '20kb' }));
+app.use((req, _res, next) => {
+  req.url = req.url.replace(/\/{2,}/g, '/');
+  req.url = req.url.replace(/^\/BackedSanedMod\//, '/BackedSanedMods/');
+  next();
+});
 app.use('/api', (_req, res, next) => {
   res.set('Cache-Control', 'no-store');
   next();
