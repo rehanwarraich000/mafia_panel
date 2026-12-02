@@ -9,10 +9,12 @@ const activationDialog = document.querySelector('#activation-dialog');
 const toast = document.querySelector('#toast');
 const historyBody = document.querySelector('#history-body');
 const licenseModuleSelect = document.querySelector('#license-module');
+const activationCodeModuleSelect = document.querySelector('#activation-code-module');
 
 let selectedModuleId = null;
 let historyOffset = 0;
 let historyTotal = 0;
+let activationCodesCache = [];
 let toastTimeout;
 
 function escapeHtml(value) {
@@ -88,19 +90,31 @@ function renderModules(data) {
   emptyState.classList.toggle('hidden', data.modules.length > 0);
   const previousModuleId = licenseModuleSelect.value;
   licenseModuleSelect.replaceChildren();
+  const previousCodeModuleId = activationCodeModuleSelect.value;
+  activationCodeModuleSelect.replaceChildren();
   if (data.modules.length === 0) {
     licenseModuleSelect.add(new Option('Add a module first', ''));
     licenseModuleSelect.disabled = true;
     renderLicenses([]);
     document.querySelector('#license-list').innerHTML =
       '<p class="license-empty">Add a module before registering serial numbers.</p>';
+    activationCodeModuleSelect.add(new Option('Add a module first', ''));
+    activationCodeModuleSelect.disabled = true;
+    renderActivationCodes([]);
+    document.querySelector('#activation-code-list').innerHTML =
+      '<p class="license-empty">Add a module before generating activation codes.</p>';
   } else {
     for (const module of data.modules) {
       licenseModuleSelect.add(new Option(`${module.name} · ${module.moduleKey}`, module.id));
+      activationCodeModuleSelect.add(new Option(`${module.name} · ${module.moduleKey}`, module.id));
     }
     licenseModuleSelect.disabled = false;
     licenseModuleSelect.value = data.modules.some((module) => module.id === previousModuleId)
       ? previousModuleId
+      : data.modules[0].id;
+    activationCodeModuleSelect.disabled = false;
+    activationCodeModuleSelect.value = data.modules.some((module) => module.id === previousCodeModuleId)
+      ? previousCodeModuleId
       : data.modules[0].id;
   }
 
@@ -164,7 +178,9 @@ async function refreshDashboard() {
   try {
     const [modules] = await Promise.all([api('/api/modules'), loadHistory(true)]);
     renderModules(modules);
-    if (modules.modules.length > 0) await loadLicenses();
+    if (modules.modules.length > 0) {
+      await Promise.all([loadLicenses(), loadActivationCodes()]);
+    }
   } catch (error) {
     if (!appShell.classList.contains('hidden')) showToast(error.message, true);
   }
@@ -202,6 +218,50 @@ async function loadLicenses() {
   if (!moduleId) return;
   const result = await api(`/api/modules/${encodeURIComponent(moduleId)}/licenses`);
   renderLicenses(result.licenses);
+}
+
+function renderActivationCodes(codes) {
+  activationCodesCache = codes;
+  const list = document.querySelector('#activation-code-list');
+  const search = document.querySelector('#activation-code-search').value.trim().toLowerCase();
+  const filteredCodes = search
+    ? codes.filter((code) => `${code.customerLabel} ${code.serialNumber || ''} ${code.status}`.toLowerCase().includes(search))
+    : codes;
+  document.querySelector('#activation-code-count').textContent = search
+    ? `${filteredCodes.length}/${codes.length}`
+    : codes.length;
+  if (codes.length === 0) {
+    list.innerHTML = '<p class="license-empty">No activation codes generated for this module.</p>';
+    return;
+  }
+  if (filteredCodes.length === 0) {
+    list.innerHTML = '<p class="license-empty">No activation codes match this search.</p>';
+    return;
+  }
+  list.innerHTML = filteredCodes.map((code) => {
+    const status = code.status.toUpperCase();
+    const usage = code.serialNumber
+        ? `Bound to ${code.serialNumber}`
+      : 'Not redeemed yet';
+    const action = code.status === 'revoked'
+      ? '<span class="code-disabled-label">DISABLED</span>'
+      : `<button class="small-button secondary" data-code-revoke="${escapeHtml(code.id)}">Disable</button>`;
+    return `<article class="license-row activation-code-row">
+      <div class="license-identity">
+        <strong>${escapeHtml(code.customerLabel)} · ${code.durationDays} day${code.durationDays === 1 ? '' : 's'}</strong>
+        <small>${escapeHtml(usage)} · ${code.redeemedAt ? `Redeemed ${formatDate(code.redeemedAt, true)}` : `Created ${formatDate(code.createdAt, true)}`}</small>
+      </div>
+      <span class="license-status code-status-${escapeHtml(code.status)}"><i></i>${status}</span>
+      <div class="license-actions">${action}</div>
+    </article>`;
+  }).join('');
+}
+
+async function loadActivationCodes() {
+  const moduleId = activationCodeModuleSelect.value;
+  if (!moduleId) return;
+  const result = await api(`/api/modules/${encodeURIComponent(moduleId)}/codes`);
+  renderActivationCodes(result.codes);
 }
 
 function updateClock() {
@@ -386,6 +446,91 @@ document.querySelector('#license-list').addEventListener('click', async (event) 
     showToast(`Serial ${actionLabels[endpointAction]}.`);
     await loadLicenses();
     await refreshDashboard();
+  } catch (error) {
+    showToast(error.message, true);
+    button.disabled = false;
+  }
+});
+
+activationCodeModuleSelect.addEventListener('change', async () => {
+  document.querySelector('#activation-code-error').textContent = '';
+  document.querySelector('#generated-code-box').classList.add('hidden');
+  try {
+    await loadActivationCodes();
+  } catch (error) {
+    showToast(error.message, true);
+  }
+});
+
+document.querySelector('#activation-code-search').addEventListener('input', () => {
+  renderActivationCodes(activationCodesCache);
+});
+
+document.querySelector('#activation-code-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const moduleId = activationCodeModuleSelect.value;
+  const formData = new FormData(event.currentTarget);
+  const days = Number(formData.get('days'));
+  const customerLabel = formData.get('customerLabel');
+  const button = event.currentTarget.querySelector('button[type="submit"]');
+  const errorView = document.querySelector('#activation-code-error');
+  errorView.textContent = '';
+  if (!moduleId) {
+    errorView.textContent = 'Add and select a module first.';
+    return;
+  }
+  if (!Number.isInteger(days) || days < 1 || days > 3650) {
+    errorView.textContent = 'Enter a whole number of days from 1 to 3650.';
+    return;
+  }
+  button.disabled = true;
+  document.querySelector('#generated-code-box').classList.add('hidden');
+  try {
+    const result = await api(`/api/modules/${encodeURIComponent(moduleId)}/codes`, {
+      method: 'POST',
+      body: JSON.stringify({ days, customerLabel }),
+    });
+    document.querySelector('#generated-code-value').value = result.code;
+    document.querySelector('#generated-code-box').classList.remove('hidden');
+    document.querySelector('#activation-code-customer').value = '';
+    showToast('Code generated. Copy and save it now; it is shown only once.');
+    await Promise.all([loadActivationCodes(), loadHistory(true)]);
+  } catch (error) {
+    errorView.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+document.querySelector('#copy-generated-code').addEventListener('click', async () => {
+  const input = document.querySelector('#generated-code-value');
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(input.value);
+    } else {
+      input.focus();
+      input.select();
+      if (!document.execCommand('copy')) throw new Error('Clipboard copy was not available.');
+    }
+    showToast('Activation code copied.');
+  } catch (error) {
+    input.focus();
+    input.select();
+    showToast('Copy failed. The code is selected so you can copy it manually.', true);
+  }
+});
+
+document.querySelector('#activation-code-list').addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-code-revoke]');
+  if (!button) return;
+  button.disabled = true;
+  try {
+    await api(`/api/modules/${encodeURIComponent(activationCodeModuleSelect.value)}/codes/${encodeURIComponent(button.dataset.codeRevoke)}/revoke`, {
+      method: 'POST',
+      body: '{}',
+    });
+    showToast('Activation code disabled. Any linked device license has also been deactivated.');
+    await Promise.all([loadActivationCodes(), loadLicenses(), loadHistory(true)]);
   } catch (error) {
     showToast(error.message, true);
     button.disabled = false;

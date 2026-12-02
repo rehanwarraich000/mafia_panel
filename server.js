@@ -91,6 +91,32 @@ db.exec(`
     occurred_at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS activation_codes (
+    id TEXT PRIMARY KEY,
+    module_id TEXT NOT NULL REFERENCES modules(id),
+    code_hash TEXT NOT NULL UNIQUE,
+    customer_label TEXT NOT NULL,
+    duration_days INTEGER NOT NULL CHECK (duration_days BETWEEN 1 AND 3650),
+    status TEXT NOT NULL DEFAULT 'unused' CHECK (status IN ('unused', 'redeemed', 'revoked')),
+    serial_number TEXT,
+    license_id TEXT REFERENCES module_licenses(id),
+    created_at TEXT NOT NULL,
+    redeemed_at TEXT,
+    revoked_at TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS activation_code_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    activation_code_id TEXT NOT NULL REFERENCES activation_codes(id),
+    module_key TEXT NOT NULL,
+    module_name TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('generated', 'redeemed', 'revoked')),
+    customer_label TEXT NOT NULL,
+    serial_number TEXT,
+    duration_days INTEGER NOT NULL,
+    occurred_at TEXT NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS admin_sessions (
     session_id TEXT PRIMARY KEY,
     expires_at INTEGER NOT NULL
@@ -104,6 +130,10 @@ db.exec(`
     ON module_licenses(module_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS license_events_occurred_at_idx
     ON license_events(occurred_at DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS activation_codes_module_id_idx
+    ON activation_codes(module_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS activation_code_events_occurred_at_idx
+    ON activation_code_events(occurred_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS admin_sessions_expires_at_idx
     ON admin_sessions(expires_at);
 `);
@@ -149,6 +179,14 @@ const accessCheckLimiter = rateLimit({
   standardHeaders: 'draft-8',
   legacyHeaders: false,
   message: { error: 'Too many access checks. Try again later.' },
+});
+
+const activationCodeRedeemLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { error: 'Too many activation attempts. Try again later.' },
 });
 
 function readCookie(req, name) {
@@ -315,7 +353,30 @@ function normalizeSerial(value) {
   return serial;
 }
 
+function normalizeActivationCode(value) {
+  if (typeof value !== 'string') return null;
+  let code = value.trim().toUpperCase().replace(/\s/g, '');
+  if (code.startsWith('MA-')) code = code.slice(3);
+  code = code.replace(/-/g, '');
+  return /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{24}$/.test(code) ? code : null;
+}
+
+function hashActivationCode(code) {
+  return crypto.createHash('sha256').update(code, 'utf8').digest('hex');
+}
+
+function generateActivationCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const random = crypto.randomBytes(24);
+  const body = Array.from(random, (value) => alphabet[value & 31]).join('');
+  return `MA-${body.match(/.{4}/g).join('-')}`;
+}
+
 function validLicenseId(value) {
+  return typeof value === 'string' && /^[a-f0-9-]{36}$/i.test(value);
+}
+
+function validActivationCodeId(value) {
   return typeof value === 'string' && /^[a-f0-9-]{36}$/i.test(value);
 }
 
@@ -334,6 +395,24 @@ function recordLicenseEvent(license, action, occurredAt, durationDays = null, ac
     durationDays,
     activatedAt,
     expiresAt,
+    occurredAt,
+  );
+}
+
+function recordActivationCodeEvent(code, module, action, occurredAt) {
+  db.prepare(`
+    INSERT INTO activation_code_events
+      (activation_code_id, module_key, module_name, action, customer_label, serial_number,
+        duration_days, occurred_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    code.id,
+    module.module_key,
+    module.name,
+    action,
+    code.customer_label,
+    code.serial_number || null,
+    code.duration_days,
     occurredAt,
   );
 }
@@ -362,6 +441,139 @@ app.post('/api/access/check', accessCheckLimiter, (req, res) => {
     status: allowed ? 'active' : (license?.status || 'not_found'),
     expiresAt: allowed ? license.expires_at : null,
   });
+});
+
+app.post('/api/access/redeem', activationCodeRedeemLimiter, (req, res) => {
+  const moduleKey = typeof req.body?.moduleKey === 'string' ? req.body.moduleKey.trim() : '';
+  const code = normalizeActivationCode(req.body?.code);
+  const serialNumber = normalizeSerial(req.body?.serialNumber);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(moduleKey) || !code || !serialNumber) {
+    return res.status(400).json({ error: 'A valid module ID, activation code, and device serial are required.' });
+  }
+
+  cleanExpiredLicenses();
+  const module = db.prepare(`
+    SELECT id, module_key, name FROM modules WHERE module_key = ?
+  `).get(moduleKey);
+  if (!module) return res.status(404).json({ error: 'Activation code is invalid or unavailable.' });
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const codeHash = hashActivationCode(code);
+  const redeem = db.transaction(() => {
+    const activationCode = db.prepare(`
+      SELECT * FROM activation_codes WHERE module_id = ? AND code_hash = ?
+    `).get(module.id, codeHash);
+    if (!activationCode || activationCode.status === 'revoked') {
+      return { statusCode: 403, body: { allowed: false, error: 'Activation code is invalid or unavailable.' } };
+    }
+
+    if (activationCode.status === 'redeemed') {
+      if (activationCode.serial_number !== serialNumber) {
+        return { statusCode: 409, body: { allowed: false, error: 'This activation code has already been used.' } };
+      }
+      const license = db.prepare(`
+        SELECT status, expires_at FROM module_licenses WHERE id = ?
+      `).get(activationCode.license_id);
+      if (license?.status === 'active' && license.expires_at > nowIso) {
+        return {
+          statusCode: 200,
+          body: { allowed: true, status: 'active', expiresAt: license.expires_at },
+        };
+      }
+      return { statusCode: 409, body: { allowed: false, error: 'This activation has already been redeemed.' } };
+    }
+
+    let license = db.prepare(`
+      SELECT id, module_id, serial_number, status, activated_at, expires_at,
+        current_duration_days, paused_at
+      FROM module_licenses WHERE module_id = ? AND serial_number = ?
+    `).get(module.id, serialNumber);
+    if (license?.status === 'paused') {
+      return { statusCode: 409, body: { allowed: false, error: 'This device license is paused.' } };
+    }
+
+    const isActive = license?.status === 'active' && license.expires_at > nowIso;
+    const activatedAt = isActive ? license.activated_at : nowIso;
+    const baseTime = isActive ? new Date(license.expires_at) : now;
+    const expiresAt = new Date(
+      baseTime.getTime() + activationCode.duration_days * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    const licenseId = license?.id || crypto.randomUUID();
+
+    if (!license) {
+      db.prepare(`
+        INSERT INTO module_licenses
+          (id, module_id, serial_number, status, activated_at, expires_at,
+            current_duration_days, created_at, updated_at)
+        VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?)
+      `).run(
+        licenseId,
+        module.id,
+        serialNumber,
+        activatedAt,
+        expiresAt,
+        activationCode.duration_days,
+        nowIso,
+        nowIso,
+      );
+      license = {
+        id: licenseId,
+        module_id: module.id,
+        serial_number: serialNumber,
+        status: 'active',
+        activated_at: activatedAt,
+        expires_at: expiresAt,
+        current_duration_days: activationCode.duration_days,
+      };
+    } else {
+      db.prepare(`
+        UPDATE module_licenses
+        SET status = 'active', activated_at = ?, expires_at = ?,
+          current_duration_days = ?, paused_at = NULL, updated_at = ?
+        WHERE id = ?
+      `).run(
+        activatedAt,
+        expiresAt,
+        (isActive ? (license.current_duration_days || 0) : 0) + activationCode.duration_days,
+        nowIso,
+        license.id,
+      );
+      license = {
+        ...license,
+        status: 'active',
+        activated_at: activatedAt,
+        expires_at: expiresAt,
+      };
+    }
+
+    db.prepare(`
+      UPDATE activation_codes
+      SET status = 'redeemed', serial_number = ?, license_id = ?, redeemed_at = ?
+      WHERE id = ? AND status = 'unused'
+    `).run(serialNumber, licenseId, nowIso, activationCode.id);
+    recordLicenseEvent(
+      { ...module, ...license, serial_number: serialNumber },
+      'activated',
+      nowIso,
+      activationCode.duration_days,
+      activatedAt,
+      expiresAt,
+    );
+    recordActivationCodeEvent(
+      { ...activationCode, serial_number: serialNumber },
+      module,
+      'redeemed',
+      nowIso,
+    );
+    return {
+      statusCode: 200,
+      body: { allowed: true, status: 'active', expiresAt },
+    };
+  });
+
+  const result = redeem();
+  return res.status(result.statusCode).json(result.body);
 });
 
 app.post('/api/login', requireSameOrigin, loginLimiter, (req, res) => {
@@ -503,6 +715,129 @@ app.post('/api/modules/:id/deactivate', requireSameOrigin, requireAuth, (req, re
   });
   deactivate();
   res.json({ id: module.id, enabled: false, deactivatedAt: now });
+});
+
+app.get('/api/modules/:id/codes', requireAuth, (req, res) => {
+  if (!validModuleId(req.params.id)) return res.status(400).json({ error: 'Invalid module ID.' });
+  const module = db.prepare('SELECT id FROM modules WHERE id = ?').get(req.params.id);
+  if (!module) return res.status(404).json({ error: 'Module not found.' });
+  const codes = db.prepare(`
+    SELECT id, customer_label AS customerLabel, duration_days AS durationDays,
+      status, serial_number AS serialNumber,
+      created_at AS createdAt, redeemed_at AS redeemedAt, revoked_at AS revokedAt
+    FROM activation_codes
+    WHERE module_id = ?
+    ORDER BY created_at DESC
+  `).all(req.params.id);
+  res.json({ codes });
+});
+
+app.post('/api/modules/:id/codes', requireSameOrigin, requireAuth, (req, res) => {
+  if (!validModuleId(req.params.id)) return res.status(400).json({ error: 'Invalid module ID.' });
+  const days = req.body?.days;
+  const customerLabel = typeof req.body?.customerLabel === 'string'
+    ? req.body.customerLabel.trim()
+    : '';
+  if (!Number.isSafeInteger(days) || days < 1 || days > 3650) {
+    return res.status(400).json({ error: 'Code duration must be a whole number from 1 to 3650 days.' });
+  }
+  if (!customerLabel || customerLabel.length > 80 || /[\u0000-\u001f\u007f]/.test(customerLabel)) {
+    return res.status(400).json({ error: 'Customer name or ID is required and must be 80 characters or fewer.' });
+  }
+  const module = db.prepare('SELECT id, module_key, name FROM modules WHERE id = ?').get(req.params.id);
+  if (!module) return res.status(404).json({ error: 'Module not found.' });
+
+  const now = new Date().toISOString();
+  let activationCode;
+  let code;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const id = crypto.randomUUID();
+    code = generateActivationCode();
+    activationCode = {
+      id,
+      duration_days: days,
+      customer_label: customerLabel,
+      serial_number: null,
+    };
+    const create = db.transaction(() => {
+      db.prepare(`
+        INSERT INTO activation_codes
+          (id, module_id, code_hash, customer_label, duration_days, status, created_at)
+        VALUES (?, ?, ?, ?, ?, 'unused', ?)
+      `).run(
+        id,
+        module.id,
+        hashActivationCode(normalizeActivationCode(code)),
+        customerLabel,
+        days,
+        now,
+      );
+      recordActivationCodeEvent(activationCode, module, 'generated', now);
+    });
+    try {
+      create();
+      break;
+    } catch (error) {
+      if (error.code !== 'SQLITE_CONSTRAINT_UNIQUE' || attempt === 4) throw error;
+      activationCode = null;
+      code = null;
+    }
+  }
+  if (!activationCode || !code) throw new Error('Unable to generate a unique activation code.');
+  res.status(201).json({
+    id: activationCode.id,
+    code,
+    customerLabel,
+    durationDays: days,
+    status: 'unused',
+    createdAt: now,
+  });
+});
+
+app.post('/api/modules/:id/codes/:codeId/revoke', requireSameOrigin, requireAuth, (req, res) => {
+  if (!validModuleId(req.params.id) || !validActivationCodeId(req.params.codeId)) {
+    return res.status(400).json({ error: 'Invalid module or activation code ID.' });
+  }
+  cleanExpiredLicenses();
+  const code = db.prepare(`
+    SELECT activation_code.*, module.module_key, module.name
+    FROM activation_codes AS activation_code
+    JOIN modules AS module ON module.id = activation_code.module_id
+    WHERE activation_code.id = ? AND activation_code.module_id = ?
+  `).get(req.params.codeId, req.params.id);
+  if (!code) return res.status(404).json({ error: 'Activation code not found.' });
+  if (code.status === 'revoked') return res.status(409).json({ error: 'This activation code is already disabled.' });
+
+  const now = new Date().toISOString();
+  const revoke = db.transaction(() => {
+    if (code.license_id) {
+      const license = db.prepare(`
+        SELECT * FROM module_licenses WHERE id = ? AND module_id = ?
+      `).get(code.license_id, code.module_id);
+      if (license && license.status !== 'inactive') {
+        db.prepare(`
+          UPDATE module_licenses
+          SET status = 'inactive', activated_at = NULL, expires_at = NULL,
+            current_duration_days = NULL, paused_at = NULL, updated_at = ?
+          WHERE id = ?
+        `).run(now, license.id);
+        recordLicenseEvent(
+          { ...code, ...license, serial_number: license.serial_number },
+          'deactivated',
+          now,
+          license.current_duration_days,
+          license.activated_at,
+          license.expires_at,
+        );
+      }
+    }
+    db.prepare(`
+      UPDATE activation_codes SET status = 'revoked', revoked_at = ? WHERE id = ?
+    `).run(now, code.id);
+    recordActivationCodeEvent(code, code, 'revoked', now);
+  });
+  revoke();
+  res.json({ id: code.id, status: 'revoked', revokedAt: now });
 });
 
 app.get('/api/modules/:id/licenses', requireAuth, (req, res) => {
@@ -719,7 +1054,8 @@ app.get('/api/history', requireAuth, (req, res) => {
   const total = db.prepare(`
     SELECT
       (SELECT COUNT(*) FROM module_events) +
-      (SELECT COUNT(*) FROM license_events) AS total
+      (SELECT COUNT(*) FROM license_events) +
+      (SELECT COUNT(*) FROM activation_code_events) AS total
   `).get().total;
   const events = db.prepare(`
     SELECT id, module_key AS moduleKey, module_name AS moduleName, action,
@@ -731,6 +1067,11 @@ app.get('/api/history', requireAuth, (req, res) => {
       duration_days AS durationDays, activated_at AS activatedAt, expires_at AS expiresAt,
       occurred_at AS occurredAt, serial_number AS serialNumber, 1 AS eventType
     FROM license_events
+    UNION ALL
+    SELECT id, module_key AS moduleKey, module_name AS moduleName, action,
+      duration_days AS durationDays, NULL AS activatedAt, NULL AS expiresAt,
+      occurred_at AS occurredAt, serial_number AS serialNumber, 2 AS eventType
+    FROM activation_code_events
     ORDER BY occurredAt DESC, eventType DESC, id DESC
     LIMIT ? OFFSET ?
   `).all(limit, offset);

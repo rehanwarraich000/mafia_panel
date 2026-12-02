@@ -6,8 +6,8 @@
     <meta name="theme-color" content="#09090d">
     <meta name="description" content="Mafia Anonymous module command center">
     <title>Mafia Anonymous | Command Center</title>
-    <link rel="stylesheet" href="/styles.css?v=serial-panel-2">
-    <script src="/app.js?v=serial-panel-2" defer></script>
+    <link rel="stylesheet" href="/styles.css?v=activation-codes-1">
+    <script src="/app.js?v=activation-codes-1" defer></script>
   </head>
   <body>
     <div class="grain" aria-hidden="true"></div>
@@ -47,6 +47,7 @@
         <nav class="side-nav" aria-label="Main navigation">
           <a class="nav-link active" href="#overview"><span class="nav-icon">◈</span> Overview <span class="nav-indicator"></span></a>
           <a class="nav-link" href="#modules"><span class="nav-icon">▣</span> Modules</a>
+          <a class="nav-link" href="#activation-codes"><span class="nav-icon">⌁</span> Activation codes</a>
           <a class="nav-link" href="#serial-licenses"><span class="nav-icon">⌁</span> Serial licenses</a>
           <a class="nav-link" href="#history"><span class="nav-icon">◷</span> Activity history</a>
         </nav>
@@ -84,6 +85,46 @@
           <article class="stat-card"><div class="stat-head"><span>ACTIVE NOW</span><span class="stat-icon red">◉</span></div><div id="stat-active" class="stat-value">—</div><div class="stat-foot"><i class="status-dot"></i> Access currently enabled</div></article>
           <article class="stat-card"><div class="stat-head"><span>INACTIVE</span><span class="stat-icon">◌</span></div><div id="stat-inactive" class="stat-value">—</div><div class="stat-foot">Waiting for your command</div></article>
           <article class="stat-card"><div class="stat-head"><span>RECORDED EVENTS</span><span class="stat-icon">↗</span></div><div id="stat-events" class="stat-value">—</div><div class="stat-foot">A complete, persistent timeline</div></article>
+        </section>
+
+        <section id="activation-codes" class="section-block activation-code-section">
+          <div class="section-heading">
+            <div><p class="eyebrow">TIME-LIMITED ACCESS <i></i></p><h2>Activation <em>codes</em></h2><p class="section-subtitle">Create a one-use code. Its duration starts when it is first redeemed in the app.</p></div>
+          </div>
+          <div class="serial-panel">
+            <form id="activation-code-form" class="serial-form code-form">
+              <div class="serial-field">
+                <label for="activation-code-module">Module</label>
+                <select id="activation-code-module" name="moduleId" required disabled>
+                  <option value="">Add a module first</option>
+                </select>
+              </div>
+              <div class="serial-field">
+                <label for="activation-code-customer">Customer name or ID</label>
+                <input id="activation-code-customer" name="customerLabel" maxlength="80" required autocomplete="off" placeholder="Enter customer name or ID">
+              </div>
+              <div class="serial-field">
+                <label for="activation-code-days">Access duration (days)</label>
+                <input id="activation-code-days" name="days" type="number" min="1" max="3650" step="1" value="30" required>
+              </div>
+              <div class="serial-form-actions">
+                <button class="button button-primary" type="submit">Generate code <span>↗</span></button>
+              </div>
+              <p class="input-hint serial-help">Each code is random and unique, redeemable once, and bound to the first device serial. Choose 1–3650 days; access starts on redemption. Copy the code now because it is shown only once.</p>
+              <div id="activation-code-error" class="form-error"></div>
+            </form>
+            <div id="generated-code-box" class="generated-code hidden" aria-live="polite">
+              <div><label for="generated-code-value">New activation code</label><p class="input-hint">Save or send this code now. The panel stores only its secure hash.</p></div>
+              <input id="generated-code-value" type="text" readonly autocomplete="off">
+              <button id="copy-generated-code" class="button button-outline" type="button">Copy code</button>
+            </div>
+            <div class="license-list-heading">
+              <h3>Codes for selected module</h3>
+              <span id="activation-code-count">0</span>
+              <input id="activation-code-search" class="code-list-search" type="search" autocomplete="off" placeholder="Search customer or device" aria-label="Search activation codes">
+            </div>
+            <div id="activation-code-list" class="license-list"><p class="license-empty">Choose a module to view its codes.</p></div>
+          </div>
         </section>
 
         <section id="serial-licenses" class="section-block serial-section">

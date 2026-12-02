@@ -53,13 +53,22 @@ An active license returns `{ "allowed": true, "status": "active", "expiresAt": "
 
 Future modules use the same integration contract: register the module once in the panel, use its unique module ID as `moduleKey`, then have its backend submit the installed serial to `/api/access/check`. Admin-only serial management and license-list endpoints require the signed panel session; the check endpoint returns only the access result and expiry.
 
+On the Mafia E Android build, the first launch displays the app-specific device serial with a **Copy serial** button. Keep the page open, register and activate that serial under the `mafia-e` module, and the app will check every 10 seconds and continue to login when access is active.
+
+The **Activation codes** section creates unique, one-use codes for a selected module and customer label. Choose a duration from 1 to 3650 days; the duration starts when the code is first redeemed in the app, and the code is bound to that device serial. The full code is shown only once and only its SHA-256 hash is stored. Disabling a redeemed code also deactivates its linked serial license. Existing serial licenses and history are retained.
+
+To redeem codes, the app must call `POST /api/access/redeem` with its module ID, code, and device serial. The existing `POST /api/access/check` endpoint remains available for serial-based clients. Generating codes in the panel alone does not update an already-built APK.
+
 ## Use the panel
 
 1. Select **Add module**, and enter a display name and unique module ID.
-2. Open **Serial access** on the module, enter a device serial number, then choose **Register inactive** or **Activate / add days**.
-3. Activation duration is a whole number of days from 1–3650. Adding days to an active serial extends its expiry.
-4. Use **Pause**, **Resume**, or **Deactivate** beside a serial to manage its access.
-5. The activity history records module and serial creation, activation/renewal, pause/resume, deactivation, and expiry. Select **Load older events** to page through the complete history.
+2. In **Activation codes**, select the module, enter a customer name or ID, set the number of days, then generate and copy the code. Give each customer a separate code.
+3. Codes are one-use and are bound to the first device serial that redeems them. The entered duration begins at redemption.
+4. Use **Disable** beside a code to prevent an unused code from being redeemed or to deactivate the linked serial license.
+5. Existing **Serial licenses** controls remain available. Registering without activation is optional; activation lasts 1–3650 whole days. Pausing freezes the remaining time.
+6. The activity history records code generation/redemption/disablement and module/serial activation changes. Select **Load older events** to page through the complete history.
+
+The application database schema changes are additive. Keep Coolify's persistent volume mounted at `/app/data` and keep `DB_PATH=/app/data/panel.sqlite` during deploys; do not remove or recreate that volume, or stored records will be lost.
 
 Activation expiry is checked when the panel reads or changes module data. It does not require a continuously running background scheduler.
 
@@ -75,6 +84,10 @@ All management endpoints require the signed admin session cookie and same-origin
 - `POST /api/modules/:id/licenses` with `{ "serialNumber": "CUSTOMER-SERIAL-001" }` (register inactive)
 - `POST /api/modules/:id/licenses/activate` with `{ "serialNumber": "CUSTOMER-SERIAL-001", "days": 30 }`
 - `POST /api/modules/:id/licenses/:licenseId/pause`, `/resume`, or `/deactivate`
+- `GET /api/modules/:id/codes`
+- `POST /api/modules/:id/codes` with `{ "customerLabel": "Customer 001", "days": 30 }` (returns the generated code once)
+- `POST /api/modules/:id/codes/:codeId/revoke` (disable a code and any linked license)
+- `POST /api/access/redeem` with `{ "moduleKey": "mafia-e", "code": "MA-...", "serialNumber": "DEVICE-SERIAL" }` (public, rate-limited, one-time redemption)
 - `POST /api/access/check` with `{ "moduleKey": "core-access", "serialNumber": "CUSTOMER-SERIAL-001" }` (public, rate-limited access check)
 - `GET /api/history?limit=50&offset=0`
 - `GET /api/health` (public health check)
