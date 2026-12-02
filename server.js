@@ -160,6 +160,7 @@ app.use(helmet({
   referrerPolicy: { policy: 'no-referrer' },
 }));
 app.use(express.json({ limit: '20kb' }));
+app.use(express.urlencoded({ extended: false, limit: '20kb' }));
 app.use('/api', (_req, res, next) => {
   res.set('Cache-Control', 'no-store');
   next();
@@ -1076,6 +1077,79 @@ app.get('/api/history', requireAuth, (req, res) => {
     LIMIT ? OFFSET ?
   `).all(limit, offset);
   res.json({ events, total, limit, offset });
+});
+
+function getCompatibilitySerial(req) {
+  const candidates = [
+    req.body?.serialNumber,
+    req.body?.serial_number,
+    req.body?.serial,
+    req.body?.deviceSerial,
+    req.body?.device_serial,
+    req.query?.serialNumber,
+    req.query?.serial_number,
+    req.query?.serial,
+    req.headers['x-device-serial'],
+  ];
+  for (const candidate of candidates) {
+    const serial = normalizeSerial(typeof candidate === 'string' ? candidate : '');
+    if (serial) return serial;
+  }
+  return '';
+}
+
+function getCompatibilityLicense(req) {
+  const serialNumber = getCompatibilitySerial(req);
+  if (!serialNumber) return { serialNumber: '', allowed: false, expiresAt: null };
+  cleanExpiredLicenses();
+  const license = db.prepare(`
+    SELECT license.status, license.expires_at
+    FROM module_licenses AS license
+    JOIN modules AS module ON module.id = license.module_id
+    WHERE module.module_key = 'mafia-e' AND license.serial_number = ?
+  `).get(serialNumber);
+  const allowed = Boolean(license && license.status === 'active'
+    && license.expires_at && license.expires_at > new Date().toISOString());
+  return {
+    serialNumber,
+    allowed,
+    status: allowed ? 'active' : (license?.status || 'not_found'),
+    expiresAt: allowed ? license.expires_at : null,
+  };
+}
+
+const compatibilityHandler = (req, res) => {
+  const license = getCompatibilityLicense(req);
+  const remainingSeconds = license.expiresAt
+    ? Math.max(0, Math.floor((new Date(license.expiresAt).getTime() - Date.now()) / 1000))
+    : 0;
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    allowed: license.allowed,
+    effective: license.allowed,
+    active: license.allowed,
+    status: license.status,
+    expiresAt: license.expiresAt,
+    secondsRemaining: remainingSeconds,
+    pollAfterMs: 10000,
+  });
+};
+
+app.all('/BackedSanedMods/server/user_trial_status.php', compatibilityHandler);
+app.all('/BackedSanedMods/server/trial_unregistered.php', (req, res) => {
+  const license = getCompatibilityLicense(req);
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    enabled: !license.allowed,
+    effective: license.allowed,
+    allowed: license.allowed,
+    active: license.allowed,
+    status: license.status,
+  });
+});
+app.all('/BackedSanedMods/server/broadcast_latest.php', (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ id: 0, broadcast: null, broadcasts: [], items: [], message: '' });
 });
 
 app.use(express.static(path.join(__dirname, 'public'), {
