@@ -164,6 +164,24 @@ app.use(express.urlencoded({ extended: false, limit: '20kb' }));
 app.use((req, _res, next) => {
   req.url = req.url.replace(/\/{2,}/g, '/');
   req.url = req.url.replace(/^\/BackedSanedMod\//, '/BackedSanedMods/');
+  if (req.method === 'POST'
+    && req.url.split('?')[0] === '/BackedSanedMods/server/user_trial_status.php') {
+    const code = req.body?.code ?? req.body?.activationCode ?? req.body?.activation_code;
+    if (typeof code === 'string' && code.trim()) {
+      req.body = {
+        ...req.body,
+        moduleKey: 'mafia-e',
+        code,
+        serialNumber: req.body?.serialNumber
+          ?? req.body?.serial_number
+          ?? req.body?.androidId
+          ?? req.body?.android_id
+          ?? req.body?.deviceSerial
+          ?? req.body?.device_serial,
+      };
+      req.url = '/api/access/redeem';
+    }
+  }
   next();
 });
 app.use('/api', (_req, res, next) => {
@@ -1091,9 +1109,13 @@ function getCompatibilitySerial(req) {
     req.body?.serial,
     req.body?.deviceSerial,
     req.body?.device_serial,
+    req.body?.androidId,
+    req.body?.android_id,
     req.query?.serialNumber,
     req.query?.serial_number,
     req.query?.serial,
+    req.query?.androidId,
+    req.query?.android_id,
     req.headers['x-device-serial'],
   ];
   for (const candidate of candidates) {
