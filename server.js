@@ -164,9 +164,16 @@ app.use(express.urlencoded({ extended: false, limit: '20kb' }));
 app.use((req, _res, next) => {
   req.url = req.url.replace(/\/{2,}/g, '/');
   req.url = req.url.replace(/^\/BackedSanedMod\//, '/BackedSanedMods/');
+  const legacyPath = req.url.split('?')[0];
   if (req.method === 'POST'
-    && req.url.split('?')[0] === '/BackedSanedMods/server/user_trial_status.php') {
-    const code = req.body?.code ?? req.body?.activationCode ?? req.body?.activation_code;
+    && [
+      '/BackedSanedMods/server/user_trial_status.php',
+      '/BackedSanedMods/server/trial_unregistered.php',
+    ].includes(legacyPath)) {
+    const code = req.body?.code
+      ?? req.body?.activationCode
+      ?? req.body?.activation_code
+      ?? req.body?.password;
     if (typeof code === 'string' && code.trim()) {
       req.body = {
         ...req.body,
