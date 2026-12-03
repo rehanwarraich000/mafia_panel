@@ -479,8 +479,14 @@ app.post('/api/access/redeem', activationCodeRedeemLimiter, (req, res) => {
   const moduleKey = typeof req.body?.moduleKey === 'string' ? req.body.moduleKey.trim() : '';
   const code = normalizeActivationCode(req.body?.code);
   const serialNumber = normalizeSerial(req.body?.serialNumber);
+  const customerLabel = typeof req.body?.customerLabel === 'string'
+    ? req.body.customerLabel.trim()
+    : '';
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(moduleKey) || !code || !serialNumber) {
     return res.status(400).json({ error: 'A valid module ID, activation code, and device serial are required.' });
+  }
+  if (customerLabel.length > 80) {
+    return res.status(400).json({ error: 'Username or password is incorrect or unavailable.' });
   }
 
   cleanExpiredLicenses();
@@ -498,6 +504,10 @@ app.post('/api/access/redeem', activationCodeRedeemLimiter, (req, res) => {
     `).get(module.id, codeHash);
     if (!activationCode || activationCode.status === 'revoked') {
       return { statusCode: 403, body: { allowed: false, error: 'Activation code is invalid or unavailable.' } };
+    }
+    if (customerLabel
+      && activationCode.customer_label.trim().toLowerCase() !== customerLabel.toLowerCase()) {
+      return { statusCode: 403, body: { allowed: false, error: 'Username or password is incorrect or unavailable.' } };
     }
 
     if (activationCode.status === 'redeemed') {
