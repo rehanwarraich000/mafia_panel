@@ -186,6 +186,7 @@ app.use((req, _res, next) => {
           ?? req.body?.deviceSerial
           ?? req.body?.device_serial,
       };
+      req.legacyCodeRedeemPath = legacyPath;
       req.url = '/api/access/redeem';
     }
   }
@@ -604,7 +605,28 @@ app.post('/api/access/redeem', activationCodeRedeemLimiter, (req, res) => {
   });
 
   const result = redeem();
-  return res.status(result.statusCode).json(result.body);
+  if (!req.legacyCodeRedeemPath) {
+    return res.status(result.statusCode).json(result.body);
+  }
+  const allowed = result.body.allowed === true;
+  const expiresAt = result.body.expiresAt || null;
+  const remainingSeconds = expiresAt
+    ? Math.max(0, Math.floor((new Date(expiresAt).getTime() - Date.now()) / 1000))
+    : 0;
+  const legacyBody = {
+    ...result.body,
+    allowed,
+    effective: allowed,
+    active: allowed,
+    status: result.body.status || (allowed ? 'active' : 'not_found'),
+    expiresAt,
+    secondsRemaining: remainingSeconds,
+    pollAfterMs: 10000,
+  };
+  if (req.legacyCodeRedeemPath === '/BackedSanedMods/server/trial_unregistered.php') {
+    legacyBody.enabled = !allowed;
+  }
+  return res.status(result.statusCode).json(legacyBody);
 });
 
 app.post('/api/login', requireSameOrigin, loginLimiter, (req, res) => {
